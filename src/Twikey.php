@@ -23,7 +23,7 @@ use Twikey\Api\Gateway\SubscriptionGateway;
 
 class Twikey
 {
-    const VERSION = '0.5.0';
+    const VERSION = '0.8.0';
     const DEBUG = false;
     private const TOKEN_TTL = 82800; // 23 h
 
