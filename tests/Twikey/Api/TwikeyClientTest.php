@@ -7,6 +7,7 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
+use Psr\SimpleCache\CacheInterface;
 use Twikey\Api\Exception\TwikeyException;
 
 /**
@@ -50,9 +51,65 @@ class TwikeyClientTest extends TestCase
         }
     }
 
+    public function testTokenIsSharedThroughCache(): void
+    {
+        $cache = $this->cache();
+        $first = $this->client(new MockHandler([new Response(200, ['Authorization' => 'token-1'])]));
+        $first->setTokenCache($cache);
+        $this->assertSame('token-1', $first->refreshTokenIfRequired());
+
+        // an empty mock fails on any http call
+        $second = $this->client(new MockHandler());
+        $second->setTokenCache($cache);
+        $this->assertSame('token-1', $second->refreshTokenIfRequired());
+    }
+
+    public function testRejectedTokenIsDroppedFromCache(): void
+    {
+        $twikey = $this->client(new MockHandler([
+            new Response(200, ['Authorization' => 'token-1']),
+            new Response(401),
+            new Response(200, ['Authorization' => 'token-2']),
+        ]));
+        $twikey->setTokenCache($this->cache());
+        $twikey->request('GET', '/creditor/transaction');
+        $this->assertSame('token-2', $twikey->refreshTokenIfRequired());
+    }
+
+    public function testLogoutDropsCachedToken(): void
+    {
+        $twikey = $this->client(new MockHandler([
+            new Response(200, ['Authorization' => 'token-1']),
+            new Response(200),
+            new Response(200, ['Authorization' => 'token-2']),
+        ]));
+        $twikey->setTokenCache($this->cache());
+        $twikey->refreshTokenIfRequired();
+        $twikey->logout();
+        $this->assertSame('token-2', $twikey->refreshTokenIfRequired());
+    }
+
     private function client(MockHandler $handler): Twikey
     {
         $http = new Client(['handler' => HandlerStack::create($handler), 'http_errors' => false]);
         return new Twikey($http, 'api-key');
+    }
+
+    private function cache(): CacheInterface
+    {
+        $items = [];
+        $cache = $this->createMock(CacheInterface::class);
+        $cache->method('get')->willReturnCallback(function ($key) use (&$items) {
+            return $items[$key] ?? null;
+        });
+        $cache->method('set')->willReturnCallback(function ($key, $value) use (&$items) {
+            $items[$key] = $value;
+            return true;
+        });
+        $cache->method('delete')->willReturnCallback(function ($key) use (&$items) {
+            unset($items[$key]);
+            return true;
+        });
+        return $cache;
     }
 }

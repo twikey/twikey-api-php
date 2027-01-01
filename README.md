@@ -61,6 +61,16 @@ $httpClient = new Client([
 $twikey = new Twikey($httpClient,$APIKEY);
 ``` 
 
+### Sharing the session token
+
+By default the session token is kept in memory, so every new process or request logs in again.
+Pass any [PSR-16](https://www.php-fig.org/psr/psr-16/) cache to share it (Redis, Memcached, filesystem, ...).
+The token grants access to your account, so use a private cache.
+
+```php
+$twikey->setTokenCache($cache); // eg. Cache::store('redis') in Laravel
+```
+
 ## Error handling
 
 Errors are thrown as a `TwikeyException`. Use `getTwikeyCode()` to act upon the error code returned by the API.

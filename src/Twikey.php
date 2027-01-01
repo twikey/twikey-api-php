@@ -7,6 +7,7 @@ use Exception;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
+use Psr\SimpleCache\CacheInterface;
 use Twikey\Api\Exception\TwikeyException;
 use Twikey\Api\Gateway\CollectionGateway;
 use Twikey\Api\Gateway\CustomerGateway;
@@ -19,8 +20,9 @@ use Twikey\Api\Gateway\SubscriptionGateway;
 
 class Twikey
 {
-    const VERSION = '0.4.1';
+    const VERSION = '0.5.0';
     const DEBUG = false;
+    private const TOKEN_TTL = 82800; // 23 h
 
     private string $lang = 'en';
     private string $endpoint;
@@ -30,6 +32,7 @@ class Twikey
     private ?string $priv_key;
     private int $lastLogin = 0;
     private ?string $apitoken = null;
+    private ?CacheInterface $token_cache = null;
 
     public DocumentGateway $document;
     public TransactionGateway $transaction;
@@ -63,6 +66,15 @@ class Twikey
         $this->collection = new CollectionGateway($this);
         $this->customer = new CustomerGateway($this);
         $this->subscription = new SubscriptionGateway($this);
+    }
+
+    /**
+     * Share the session token between processes/requests, so not every one of them has to log in again.
+     * Any PSR-16 cache will do. The token grants access to your account, so use a private cache.
+     */
+    public function setTokenCache(CacheInterface $cache): void
+    {
+        $this->token_cache = $cache;
     }
 
     /**
@@ -112,8 +124,14 @@ class Twikey
      */
     public function refreshTokenIfRequired($force = false) : string
     {
-        if (!$force && (time() - $this->lastLogin) < 82800 /*23 h*/) {
-            return $this->apitoken;
+        if (!$force) {
+            if ($this->isTokenValid()) {
+                return $this->apitoken;
+            }
+            $this->loadCachedToken();
+            if ($this->isTokenValid()) {
+                return $this->apitoken;
+            }
         }
 
         $options['headers'] = [
@@ -134,10 +152,13 @@ class Twikey
         if (count($response->getHeader("Authorization")) == 1) {
             $this->apitoken = $response->getHeader("Authorization")[0];
             $this->lastLogin = time();
+            if ($this->token_cache !== null) {
+                // keep the login time, so a process picking up the token doesn't extend its lifetime
+                $this->token_cache->set($this->tokenCacheKey(), ['token' => $this->apitoken, 'time' => $this->lastLogin], self::TOKEN_TTL);
+            }
             return $this->apitoken;
         } else if (count($response->getHeader("Apierror")) == 1) {
-            $this->apitoken = "";
-            $this->lastLogin = 0;
+            $this->forgetToken();
             throw new TwikeyException($response->getHeader("Apierror")[0]);
         } else {
             throw new TwikeyException("General Twikey exception : " . $response->getReasonPhrase());
@@ -151,15 +172,51 @@ class Twikey
      */
     public function logout()
     {
+        if (!$this->isTokenValid()) {
+            $this->loadCachedToken();
+        }
         $options['headers'] = [
             "User-Agent" => $this->user_agent,
             "Accept-Language" => $this->lang,
             "Authorization" => $this->apitoken
         ];
         $response = $this->http_client->request('GET', $this->endpoint . '/creditor', $options);
+        $this->forgetToken();
         if ($response->getStatusCode() >= 400) {
             throw new TwikeyException($response->getReasonPhrase());
         }
+    }
+
+    private function isTokenValid(): bool
+    {
+        return $this->apitoken !== null && (time() - $this->lastLogin) < self::TOKEN_TTL;
+    }
+
+    private function loadCachedToken(): void
+    {
+        if ($this->token_cache === null) {
+            return;
+        }
+        $cached = $this->token_cache->get($this->tokenCacheKey());
+        if (is_array($cached) && isset($cached['token'], $cached['time'])) {
+            $this->apitoken = $cached['token'];
+            $this->lastLogin = $cached['time'];
+        }
+    }
+
+    private function forgetToken(): void
+    {
+        $this->apitoken = null;
+        $this->lastLogin = 0;
+        if ($this->token_cache !== null) {
+            $this->token_cache->delete($this->tokenCacheKey());
+        }
+    }
+
+    private function tokenCacheKey(): string
+    {
+        // unique per account and environment, without exposing the api key
+        return 'twikey_token_' . sha1($this->endpoint . '|' . $this->api_key);
     }
 
     private function calcOtp ($priv_key) : string {
@@ -196,7 +253,12 @@ class Twikey
             "Authorization" => $this->refreshTokenIfRequired()
         ], $headers);
         $options['headers'] = $headers;
-        return $this->http_client->request($method, $fulluri, $options);
+        $response = $this->http_client->request($method, $fulluri, $options);
+        if (in_array($response->getStatusCode(), [401, 403], true)) {
+            // the token may have been revoked, don't keep handing it out for the rest of its lifetime
+            $this->forgetToken();
+        }
+        return $response;
     }
 
     /**
