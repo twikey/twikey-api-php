@@ -5,8 +5,15 @@ namespace Twikey\Api;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\HttpFactory;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Client\ClientInterface;
+use Psr\Http\Message\RequestFactoryInterface;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamFactoryInterface;
+use Psr\Http\Message\StreamInterface;
 use Psr\SimpleCache\CacheInterface;
 use Twikey\Api\Exception\TwikeyException;
 
@@ -87,6 +94,98 @@ class TwikeyClientTest extends TestCase
         $twikey->refreshTokenIfRequired();
         $twikey->logout();
         $this->assertSame('token-2', $twikey->refreshTokenIfRequired());
+    }
+
+    public function testRequestsAreSentThroughPlainPsr18Client(): void
+    {
+        // only knows sendRequest, like any non Guzzle client
+        $http = new class implements ClientInterface {
+            public array $requests = [];
+
+            public function sendRequest(RequestInterface $request): ResponseInterface
+            {
+                $this->requests[] = $request;
+                return new Response(200, ['Authorization' => 'token-1'], '{}');
+            }
+        };
+        $twikey = new Twikey($http, 'api key&', 'https://api.example.com');
+
+        $twikey->document->create(['email' => 'john+doe@example.com', 'firstname' => 'John Doe']);
+        $twikey->customer->update(['customerNumber' => 'C1', 'companyName' => 'A & B']);
+        $twikey->invoice->create('{"number":"1"}');
+
+        [$login, $create, $update, $invoice] = $http->requests;
+        $this->assertSame('POST', $login->getMethod());
+        $this->assertSame('apiToken=api+key%26', (string)$login->getBody());
+        $this->assertSame('', $login->getHeaderLine('Authorization'));
+
+        $this->assertSame('https://api.example.com/creditor/invite', (string)$create->getUri());
+        $this->assertSame('token-1', $create->getHeaderLine('Authorization'));
+        $this->assertSame('application/x-www-form-urlencoded', $create->getHeaderLine('Content-Type'));
+        $this->assertSame('email=john%2Bdoe%40example.com&firstname=John+Doe', (string)$create->getBody());
+
+        $this->assertSame('PATCH', $update->getMethod());
+        $this->assertSame('customerNumber=C1&companyName=A%20%26%20B', $update->getUri()->getQuery());
+
+        $this->assertSame('application/json', $invoice->getHeaderLine('Content-Type'));
+        $this->assertSame('{"number":"1"}', (string)$invoice->getBody());
+    }
+
+    public function testPassedFactoriesAreUsed(): void
+    {
+        $request_factory = $this->createMock(RequestFactoryInterface::class);
+        $request_factory->expects($this->once())->method('createRequest')
+            ->willReturnCallback([new HttpFactory(), 'createRequest']);
+        $stream_factory = $this->createMock(StreamFactoryInterface::class);
+        $stream_factory->expects($this->once())->method('createStream')
+            ->willReturnCallback([new HttpFactory(), 'createStream']);
+
+        $twikey = $this->client(new MockHandler([new Response(200, ['Authorization' => 'token-1'])]));
+        $twikey->setFactories($request_factory, $stream_factory);
+        $this->assertSame('token-1', $twikey->refreshTokenIfRequired());
+    }
+
+    public function testClientThatIsAFactoryIsUsedAsFactory(): void
+    {
+        $http = new class implements ClientInterface, RequestFactoryInterface, StreamFactoryInterface {
+            public int $created = 0;
+
+            public function sendRequest(RequestInterface $request): ResponseInterface
+            {
+                return new Response(200, ['Authorization' => 'token-1']);
+            }
+
+            public function createRequest(string $method, $uri): RequestInterface
+            {
+                $this->created++;
+                return (new HttpFactory())->createRequest($method, $uri);
+            }
+
+            public function createStream(string $content = ''): StreamInterface
+            {
+                return (new HttpFactory())->createStream($content);
+            }
+
+            public function createStreamFromFile(string $filename, string $mode = 'r'): StreamInterface
+            {
+                return (new HttpFactory())->createStreamFromFile($filename, $mode);
+            }
+
+            public function createStreamFromResource($resource): StreamInterface
+            {
+                return (new HttpFactory())->createStreamFromResource($resource);
+            }
+        };
+        $twikey = new Twikey($http, 'api-key');
+        $twikey->refreshTokenIfRequired();
+        $this->assertSame(1, $http->created);
+    }
+
+    public function testUnsupportedRequestOptionIsRefused(): void
+    {
+        $twikey = $this->client(new MockHandler([new Response(200, ['Authorization' => 'token-1'])]));
+        $this->expectException(\InvalidArgumentException::class);
+        $twikey->request('POST', '/creditor/invite', ['multipart' => []]);
     }
 
     private function client(MockHandler $handler): Twikey

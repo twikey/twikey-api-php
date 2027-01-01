@@ -4,9 +4,12 @@ declare(strict_types=1);
 namespace Twikey\Api;
 
 use Exception;
+use InvalidArgumentException;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
+use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamFactoryInterface;
 use Psr\SimpleCache\CacheInterface;
 use Twikey\Api\Exception\TwikeyException;
 use Twikey\Api\Gateway\CollectionGateway;
@@ -33,6 +36,8 @@ class Twikey
     private int $lastLogin = 0;
     private ?string $apitoken = null;
     private ?CacheInterface $token_cache = null;
+    private ?RequestFactoryInterface $request_factory = null;
+    private ?StreamFactoryInterface $stream_factory = null;
 
     public DocumentGateway $document;
     public TransactionGateway $transaction;
@@ -66,6 +71,16 @@ class Twikey
         $this->collection = new CollectionGateway($this);
         $this->customer = new CustomerGateway($this);
         $this->subscription = new SubscriptionGateway($this);
+    }
+
+    /**
+     * PSR-17 factories used to build the requests. Only needed when the http client isn't a factory itself
+     * and Guzzle isn't installed.
+     */
+    public function setFactories(RequestFactoryInterface $request_factory, StreamFactoryInterface $stream_factory): void
+    {
+        $this->request_factory = $request_factory;
+        $this->stream_factory = $stream_factory;
     }
 
     /**
@@ -148,7 +163,7 @@ class Twikey
             $options['form_params']["otp"] = $otp;
         }
 
-        $response = $this->http_client->request('POST', $this->endpoint . '/creditor', $options);
+        $response = $this->send('POST', $this->endpoint . '/creditor', $options);
         if (count($response->getHeader("Authorization")) == 1) {
             $this->apitoken = $response->getHeader("Authorization")[0];
             $this->lastLogin = time();
@@ -177,10 +192,12 @@ class Twikey
         }
         $options['headers'] = [
             "User-Agent" => $this->user_agent,
-            "Accept-Language" => $this->lang,
-            "Authorization" => $this->apitoken
+            "Accept-Language" => $this->lang
         ];
-        $response = $this->http_client->request('GET', $this->endpoint . '/creditor', $options);
+        if ($this->apitoken !== null) {
+            $options['headers']["Authorization"] = $this->apitoken;
+        }
+        $response = $this->send('GET', $this->endpoint . '/creditor', $options);
         $this->forgetToken();
         if ($response->getStatusCode() >= 400) {
             throw new TwikeyException($response->getReasonPhrase());
@@ -236,7 +253,7 @@ class Twikey
     /**
      * @param string $method
      * @param string $uri
-     * @param array $options
+     * @param array $options supports 'headers', 'query', 'form_params' and 'body'
      * @return ResponseInterface
      * @throws ClientExceptionInterface
      * @throws TwikeyException
@@ -253,12 +270,64 @@ class Twikey
             "Authorization" => $this->refreshTokenIfRequired()
         ], $headers);
         $options['headers'] = $headers;
-        $response = $this->http_client->request($method, $fulluri, $options);
+        $response = $this->send($method, $fulluri, $options);
         if (in_array($response->getStatusCode(), [401, 403], true)) {
             // the token may have been revoked, don't keep handing it out for the rest of its lifetime
             $this->forgetToken();
         }
         return $response;
+    }
+
+    /**
+     * @throws TwikeyException
+     */
+    private function resolveFactories(): void
+    {
+        if ($this->request_factory !== null) {
+            return;
+        }
+        if ($this->http_client instanceof RequestFactoryInterface && $this->http_client instanceof StreamFactoryInterface) {
+            $this->setFactories($this->http_client, $this->http_client);
+        } else if (class_exists(\GuzzleHttp\Psr7\HttpFactory::class)) {
+            $factory = new \GuzzleHttp\Psr7\HttpFactory();
+            $this->setFactories($factory, $factory);
+        } else {
+            throw new TwikeyException("No PSR-17 factories available, pass them using Twikey::setFactories()");
+        }
+    }
+
+    /**
+     * Turns the options into a PSR-7 request, so any PSR-18 client can send it
+     * @throws ClientExceptionInterface
+     * @throws TwikeyException
+     */
+    private function send(string $method, string $uri, array $options): ResponseInterface
+    {
+        $unsupported = array_diff(array_keys($options), ['headers', 'query', 'form_params', 'body']);
+        if ($unsupported) {
+            // fail loudly instead of silently sending an incomplete request
+            throw new InvalidArgumentException('Unsupported request options: ' . implode(', ', $unsupported));
+        }
+
+        $this->resolveFactories();
+        $request = $this->request_factory->createRequest($method, $uri);
+        if (isset($options['query'])) {
+            $query = http_build_query($options['query'], '', '&', PHP_QUERY_RFC3986);
+            $request = $request->withUri($request->getUri()->withQuery($query));
+        }
+        foreach ($options['headers'] ?? [] as $name => $value) {
+            $request = $request->withHeader($name, $value);
+        }
+
+        $body = $options['body'] ?? null;
+        if (isset($options['form_params'])) {
+            $body = http_build_query($options['form_params'], '', '&');
+        }
+        if ($body !== null) {
+            $request = $request->withBody($this->stream_factory->createStream($body));
+        }
+
+        return $this->http_client->sendRequest($request);
     }
 
     /**
