@@ -20,6 +20,28 @@ To use the Twikey API client, the following things are required:
 + Get yourself a [Twikey account](https://www.twikey.com).
 + PHP >= 5.6
 + Up-to-date OpenSSL (or other SSL/TLS toolkit)
++ Any [PSR-18](https://www.php-fig.org/psr/psr-18/) HTTP client of your choice, eg. Guzzle (`composer require guzzlehttp/guzzle`)
+
+### Why we depend on psr/http-factory ###
+
+We are careful about what we force into your project, so here is the reason for this one.
+You choose the HTTP client, and PSR-18 clients only accept a PSR-7 request object. `psr/http-factory`
+is the standard ([PSR-17](https://www.php-fig.org/psr/psr-17/)) way to create one. It only contains
+interfaces: we don't force any implementation on you.
+
+The implementation is taken from, in this order:
+
+1. The factories you pass with `$twikey->setFactories($requestFactory, $streamFactory)`
+2. Your HTTP client, if it is also a factory (eg. Symfony's `Psr18Client`)
+3. Guzzle's `HttpFactory`, if installed (`guzzlehttp/psr7` 2.x)
+
+If none of these is available, the first call throws a `TwikeyException`.
+With another client you can for instance use [nyholm/psr7](https://github.com/Nyholm/psr7):
+
+```php
+$factory = new \Nyholm\Psr7\Factory\Psr17Factory();
+$twikey->setFactories($factory, $factory);
+```
 
 ## Composer Installation ##
 
@@ -60,6 +82,20 @@ $httpClient = new Client([
 
 $twikey = new Twikey($httpClient,$APIKEY);
 ``` 
+
+### Sharing the session token
+
+By default the session token is kept in memory, so every new process or request logs in again.
+Pass any [PSR-16](https://www.php-fig.org/psr/psr-16/) cache to share it (Redis, Memcached, filesystem, ...).
+The token grants access to your account, so use a private cache.
+
+```php
+$twikey->setTokenCache($cache); // eg. Cache::store('redis') in Laravel
+```
+
+## Error handling
+
+Errors are thrown as a `TwikeyException`. Use `getTwikeyCode()` to act upon the error code returned by the API.
 
 ## Documents
 
