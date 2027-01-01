@@ -61,6 +61,10 @@ $httpClient = new Client([
 $twikey = new Twikey($httpClient,$APIKEY);
 ``` 
 
+## Error handling
+
+Errors are thrown as a `TwikeyException`. Use `getTwikeyCode()` to act upon the error code returned by the API.
+
 ## Documents
 
 Invite a customer to sign a SEPA mandate using a specific behaviour template (ct) that allows you to configure 

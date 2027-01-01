@@ -208,16 +208,17 @@ class Twikey
             $http_code = $response->getStatusCode();
             $server_output = (string)$response->getBody();
             if ($http_code == 400) { // normal user error
-                try {
-                    $jsonError = json_decode($server_output);
-                    $twikeyCode = $jsonError->code;
-                    $translatedError = $jsonError->message;
+                $jsonError = json_decode($server_output);
+                if (isset($jsonError->code, $jsonError->message)) {
+                    $twikeyCode = (string)$jsonError->code;
+                    $translatedError = (string)$jsonError->message;
                     error_log(sprintf("%s : Error = %s: %s [%d]", $context, $twikeyCode, $translatedError, $http_code), 0);
-                } catch (Exception $e) {
+                } else {
+                    $twikeyCode = "err_unknown";
                     $translatedError = "General error";
                     error_log(sprintf("%s : Error = %s [%d]", $context, $server_output, $http_code), 0);
                 }
-                throw new TwikeyException($translatedError);
+                throw new TwikeyException($translatedError, $twikeyCode);
             } else if ($http_code > 400) {
                 error_log(sprintf("%s : Error = %s (%s)", $context, $server_output, $this->endpoint), 0);
                 throw new TwikeyException("General error");
